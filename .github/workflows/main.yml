@@ -1,0 +1,202 @@
+
+name: Build REDLINE for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Baixar arquivos
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Localizar REDLINE dentro dos ZIPs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $root = $env:GITHUB_WORKSPACE
+          $zips = @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.zip' |
+            Where-Object {
+              $_.FullName -notmatch '[\\/](\.git|node_modules|build-src|release)[\\/]'
+            })
+
+          Write-Host "ZIPs encontrados: $($zips.Count)"
+          foreach ($item in $zips) {
+            Write-Host " - $($item.FullName)"
+          }
+
+          if ($zips.Count -eq 0) {
+            throw 'Nenhum ZIP foi enviado ao repositorio. Envie optimax-game-center-windows-project.zip e confirme o Commit changes.'
+          }
+
+          $projects = @()
+
+          foreach ($candidate in $zips) {
+            $archive = $null
+
+            try {
+              $archive = [System.IO.Compression.ZipFile]::OpenRead($candidate.FullName)
+
+              foreach ($entry in $archive.Entries) {
+                if ($entry.FullName -notmatch '(^|/)package\.json$') {
+                  continue
+                }
+
+                $reader = $null
+
+                try {
+                  $reader = [System.IO.StreamReader]::new($entry.Open())
+                  $manifest = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+
+                  if (
+                    $manifest.name -eq 'redline-performance' -and
+                    $manifest.version -eq '2.1.2' -and
+                    $manifest.main -eq 'electron/main.cjs' -and
+                    $manifest.scripts.'dist:win'
+                  ) {
+                    $projects += [PSCustomObject]@{
+                      Zip = $candidate
+                      Canonical = ($candidate.Name -ieq 'optimax-game-center-windows-project.zip')
+                      Version = [string]$manifest.version
+                    }
+
+                    Write-Host "REDLINE 2.1.2 encontrado: $($candidate.FullName)"
+                    break
+                  }
+                }
+                catch {
+                  Write-Host "Manifesto ZIP ignorado: $($entry.FullName)"
+                }
+                finally {
+                  if ($reader) {
+                    $reader.Dispose()
+                  }
+                }
+              }
+            }
+            catch {
+              Write-Host "Nao foi possivel ler: $($candidate.FullName)"
+            }
+            finally {
+              if ($archive) {
+                $archive.Dispose()
+              }
+            }
+          }
+
+          if ($projects.Count -eq 0) {
+            throw 'Os ZIPs foram encontrados, mas nenhum contem REDLINE Performance 2.1.2. Substitua o ZIP antigo pelo novo e faca Commit changes.'
+          }
+
+          $selected = $projects |
+            Sort-Object -Property `
+              @{ Expression = { $_.Canonical }; Descending = $true }, `
+              @{ Expression = { $_.Zip.LastWriteTimeUtc }; Descending = $true } |
+            Select-Object -First 1
+
+          Write-Host "ZIP selecionado: $($selected.Zip.FullName)"
+
+          $destination = Join-Path $root 'build-src'
+
+          if (Test-Path -LiteralPath $destination) {
+            Remove-Item -LiteralPath $destination -Recurse -Force
+          }
+
+          Expand-Archive -LiteralPath $selected.Zip.FullName -DestinationPath $destination -Force
+
+          $matches = @()
+
+          Get-ChildItem -LiteralPath $destination -Recurse -File -Filter 'package.json' |
+            ForEach-Object {
+              try {
+                $pkg = Get-Content -LiteralPath $_.FullName -Raw |
+                  ConvertFrom-Json -ErrorAction Stop
+
+                if (
+                  $pkg.name -eq 'redline-performance' -and
+                  $pkg.version -eq '2.1.2' -and
+                  $pkg.main -eq 'electron/main.cjs' -and
+                  $pkg.scripts.'dist:win'
+                ) {
+                  $matches += $_
+                }
+              }
+              catch {}
+            }
+
+          if ($matches.Count -ne 1) {
+            throw "Estrutura extraida invalida: esperado 1 package.json REDLINE 2.1.2; encontrados $($matches.Count)."
+          }
+
+          $projectDir = Split-Path -Parent $matches[0].FullName
+
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "REDLINE_PROJECT_DIR=$projectDir"
+
+          Write-Host "Projeto pronto: $projectDir"
+
+      - name: Instalar dependencias
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:REDLINE_PROJECT_DIR
+
+          try {
+            npm install --no-audit --no-fund
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'npm install falhou.'
+            }
+
+            npm ls framer-motion motion-dom motion-utils
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'As dependencias do Framer Motion estao inconsistentes.'
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Testar e compilar REDLINE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:REDLINE_PROJECT_DIR
+
+          try {
+            npm run dist:win
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Os testes ou a compilacao do REDLINE falharam.'
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Disponibilizar executavel
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-Windows
+          path: build-src/**/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
